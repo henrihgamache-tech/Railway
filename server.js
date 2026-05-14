@@ -1,0 +1,177 @@
+const express = require("express");
+const cors = require("cors");
+const puppeteer = require("puppeteer-core");
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const BRIGHTDATA_WS =
+  process.env.BRIGHTDATA_WS_URL ||
+  "wss://brd-customer-hl_5ed562ca-zone-scraping_browser1:i52y45fhzafm@brd.superproxy.io:9222";
+
+const AUTH_TOKEN = process.env.BRIDGE_AUTH_TOKEN || "change-me-in-production";
+
+app.use((req, res, next) => {
+  if (req.path === "/health") return next();
+  const token = req.headers["x-bridge-token"];
+  if (token !== AUTH_TOKEN) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  next();
+});
+
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok" });
+});
+
+// POST /search-images
+// Body: { query: string, maxImages: number }
+// Returns: { images: Array<{ url, base64, mimeType, title }>, textContext: string }
+app.post("/search-images", async (req, res) => {
+  const { query, maxImages = 2 } = req.body;
+  if (!query) return res.status(400).json({ error: "query required" });
+
+  let browser;
+  const results = { images: [], textContext: "" };
+
+  try {
+    console.log(`Connecting to Bright Data for query: "${query}"`);
+
+    browser = await puppeteer.connect({
+      browserWSEndpoint: BRIGHTDATA_WS,
+      defaultViewport: { width: 1280, height: 800 },
+    });
+
+    // Text context via DuckDuckGo HTML
+    try {
+      const textPage = await browser.newPage();
+      await textPage.setUserAgent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+      );
+      await textPage.goto(
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(
+          query + " mathematical diagram drawing"
+        )}`,
+        { waitUntil: "domcontentloaded", timeout: 15000 }
+      );
+      const text = await textPage.evaluate(() => {
+        const snippets = document.querySelectorAll(".result__snippet");
+        return Array.from(snippets)
+          .slice(0, 5)
+          .map((s) => s.textContent?.trim())
+          .filter(Boolean)
+          .join(" | ");
+      });
+      results.textContext = text.substring(0, 800);
+      await textPage.close();
+      console.log(`Text context: ${results.textContext.length} chars`);
+    } catch (textErr) {
+      console.error("Text search failed:", textErr.message);
+    }
+
+    // Image search via Google Images
+    try {
+      const imgPage = await browser.newPage();
+      await imgPage.setUserAgent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+      );
+
+      const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(
+        query + " diagram math"
+      )}&tbm=isch&safe=active`;
+
+      await imgPage.goto(searchUrl, {
+        waitUntil: "networkidle2",
+        timeout: 20000,
+      });
+
+      await new Promise((r) => setTimeout(r, 3000));
+
+      const imgUrls = await imgPage.evaluate((max) => {
+        const imgs = Array.from(document.querySelectorAll("img"));
+        return imgs
+          .filter((img) => {
+            const src = img.src || "";
+            return (
+              src.startsWith("http") &&
+              !src.includes("gstatic.com/images/branding") &&
+              !src.includes("googlelogo") &&
+              src.length > 100 &&
+              (img.naturalWidth > 80 || img.width > 80)
+            );
+          })
+          .map((img) => ({
+            src: img.src,
+            alt: img.alt || "",
+            w: img.naturalWidth || img.width || 0,
+          }))
+          .sort((a, b) => b.w - a.w)
+          .slice(0, max)
+          .map((i) => i.src);
+      }, maxImages * 3);
+
+      console.log(`Found ${imgUrls.length} image URLs`);
+
+      for (const url of imgUrls) {
+        if (results.images.length >= maxImages) break;
+        try {
+          const imgResponse = await imgPage.evaluate(async (imgUrl) => {
+            const r = await fetch(imgUrl);
+            if (!r.ok) return null;
+            const blob = await r.blob();
+            const ct = blob.type;
+            if (!ct.startsWith("image/")) return null;
+            return new Promise((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () =>
+                resolve({
+                  base64: reader.result.split(",")[1],
+                  mimeType: ct.split(";")[0],
+                });
+              reader.onerror = () => resolve(null);
+              reader.readAsDataURL(blob);
+            });
+          }, url);
+
+          if (imgResponse && imgResponse.base64) {
+            results.images.push({
+              url,
+              base64: imgResponse.base64,
+              mimeType: imgResponse.mimeType,
+              title: query,
+            });
+            console.log(
+              `Fetched image ${results.images.length}: ${url.substring(0, 60)}...`
+            );
+          }
+        } catch (fetchErr) {
+          console.error(`Failed to fetch ${url}: ${fetchErr.message}`);
+        }
+      }
+
+      await imgPage.close();
+    } catch (imgErr) {
+      console.error("Image search failed:", imgErr.message);
+    }
+  } catch (err) {
+    console.error("Browser error:", err.message);
+    return res.status(500).json({ error: err.message, ...results });
+  } finally {
+    if (browser) {
+      try {
+        await browser.disconnect();
+      } catch {}
+    }
+  }
+
+  console.log(
+    `Returning ${results.images.length} images, ${results.textContext.length} chars context`
+  );
+  res.json(results);
+});
+
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => {
+  console.log(`Bright Data bridge listening on port ${PORT}`);
+});
