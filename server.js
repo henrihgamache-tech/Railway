@@ -12,6 +12,14 @@ const BRIGHTDATA_WS =
 
 const AUTH_TOKEN = process.env.BRIDGE_AUTH_TOKEN || "change-me-in-production";
 
+const HF_API_URL = "https://router.huggingface.co/v1/chat/completions";
+const HF_CHAT_MODEL = process.env.HF_CHAT_MODEL || "moonshotai/Kimi-K3:together";
+const MAX_HISTORY_MESSAGES = 20; // bound in-memory session size (user+assistant turns)
+
+// In-memory chat session store: sessionId -> array of {role, content} messages.
+// This resets whenever the process restarts; it's not persisted anywhere.
+const chatSessions = new Map();
+
 app.use((req, res, next) => {
   if (req.path === "/health") return next();
   const token = req.headers["x-bridge-token"];
@@ -169,6 +177,86 @@ app.post("/search-images", async (req, res) => {
     `Returning ${results.images.length} images, ${results.textContext.length} chars context`
   );
   res.json(results);
+});
+
+// POST /chat
+// Body: {
+//   sessionId?: string,   // continue a conversation held in memory server-side
+//   message?: string,     // user's new text message
+//   imageUrl?: string,    // optional image to attach to this message
+//   messages?: Array,     // pass a full OpenAI-style message array instead of message/imageUrl
+//   model?: string,       // override the HF router model (default: moonshotai/Kimi-K3:together)
+//   reset?: boolean       // clear history for sessionId before sending this turn
+// }
+// Returns: { sessionId, reply: { role, content }, history: Array }
+app.post("/chat", async (req, res) => {
+  if (!process.env.HF_TOKEN) {
+    return res.status(500).json({ error: "HF_TOKEN is not configured on the server" });
+  }
+
+  const { sessionId, message, imageUrl, messages, model, reset } = req.body || {};
+
+  if (!message && !messages) {
+    return res.status(400).json({ error: "message or messages is required" });
+  }
+
+  const key = sessionId || null;
+  if (reset && key) chatSessions.delete(key);
+
+  // History is only tracked when a sessionId is supplied; otherwise this call is stateless.
+  let history = key ? chatSessions.get(key) || [] : [];
+
+  let outgoingMessages;
+  if (messages) {
+    outgoingMessages = [...history, ...messages];
+  } else {
+    const content = imageUrl
+      ? [
+          { type: "text", text: message },
+          { type: "image_url", image_url: { url: imageUrl } },
+        ]
+      : message;
+    outgoingMessages = [...history, { role: "user", content }];
+  }
+
+  try {
+    const hfResponse = await fetch(HF_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.HF_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messages: outgoingMessages,
+        model: model || HF_CHAT_MODEL,
+      }),
+    });
+
+    const data = await hfResponse.json();
+
+    if (!hfResponse.ok) {
+      console.error("HF router error:", data);
+      return res.status(hfResponse.status).json({ error: data.error || data });
+    }
+
+    const reply = data.choices?.[0]?.message;
+    if (!reply) {
+      return res.status(502).json({ error: "No reply from model", raw: data });
+    }
+
+    if (key) {
+      const updated = [...outgoingMessages, reply].slice(-MAX_HISTORY_MESSAGES);
+      chatSessions.set(key, updated);
+      history = updated;
+    } else {
+      history = [...outgoingMessages, reply];
+    }
+
+    res.json({ sessionId: key, reply, history });
+  } catch (err) {
+    console.error("Chat request failed:", err.message);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 const PORT = process.env.PORT || 3001;
