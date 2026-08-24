@@ -12,8 +12,9 @@ const BRIGHTDATA_WS =
 
 const AUTH_TOKEN = process.env.BRIDGE_AUTH_TOKEN || "change-me-in-production";
 
-const HF_API_URL = "https://router.huggingface.co/v1/chat/completions";
-const HF_CHAT_MODEL = process.env.HF_CHAT_MODEL || "moonshotai/Kimi-K3:together";
+const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
+const NVIDIA_CHAT_MODEL =
+  process.env.NVIDIA_CHAT_MODEL || "meta/llama-3.2-11b-vision-instruct";
 const MAX_HISTORY_MESSAGES = 20; // bound in-memory session size (user+assistant turns)
 
 // In-memory chat session store: sessionId -> array of {role, content} messages.
@@ -185,13 +186,13 @@ app.post("/search-images", async (req, res) => {
 //   message?: string,     // user's new text message
 //   imageUrl?: string,    // optional image to attach to this message
 //   messages?: Array,     // pass a full OpenAI-style message array instead of message/imageUrl
-//   model?: string,       // override the HF router model (default: moonshotai/Kimi-K3:together)
+//   model?: string,       // override the NVIDIA NIM model (default: meta/llama-3.2-11b-vision-instruct)
 //   reset?: boolean       // clear history for sessionId before sending this turn
 // }
 // Returns: { sessionId, reply: { role, content }, history: Array }
 app.post("/chat", async (req, res) => {
-  if (!process.env.HF_TOKEN) {
-    return res.status(500).json({ error: "HF_TOKEN is not configured on the server" });
+  if (!process.env.NVIDIA_API_KEY) {
+    return res.status(500).json({ error: "NVIDIA_API_KEY is not configured on the server" });
   }
 
   const { sessionId, message, imageUrl, messages, model, reset } = req.body || {};
@@ -220,23 +221,23 @@ app.post("/chat", async (req, res) => {
   }
 
   try {
-    const hfResponse = await fetch(HF_API_URL, {
+    const nimResponse = await fetch(NVIDIA_API_URL, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${process.env.HF_TOKEN}`,
+        Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
         messages: outgoingMessages,
-        model: model || HF_CHAT_MODEL,
+        model: model || NVIDIA_CHAT_MODEL,
       }),
     });
 
-    const data = await hfResponse.json();
+    const data = await nimResponse.json();
 
-    if (!hfResponse.ok) {
-      console.error("HF router error:", data);
-      return res.status(hfResponse.status).json({ error: data.error || data });
+    if (!nimResponse.ok) {
+      console.error("NVIDIA NIM error:", data);
+      return res.status(nimResponse.status).json({ error: data.error || data });
     }
 
     const reply = data.choices?.[0]?.message;
