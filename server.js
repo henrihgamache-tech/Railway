@@ -13,8 +13,7 @@ const BRIGHTDATA_WS =
 const AUTH_TOKEN = process.env.BRIDGE_AUTH_TOKEN || "change-me-in-production";
 
 const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
-const NVIDIA_CHAT_MODEL =
-  process.env.NVIDIA_CHAT_MODEL || "meta/llama-3.2-11b-vision-instruct";
+const NVIDIA_CHAT_MODEL = process.env.NVIDIA_CHAT_MODEL || "z-ai/glm-5.1";
 const MAX_HISTORY_MESSAGES = 20; // bound in-memory session size (user+assistant turns)
 
 // In-memory chat session store: sessionId -> array of {role, content} messages.
@@ -186,7 +185,7 @@ app.post("/search-images", async (req, res) => {
 //   message?: string,     // user's new text message
 //   imageUrl?: string,    // optional image to attach to this message
 //   messages?: Array,     // pass a full OpenAI-style message array instead of message/imageUrl
-//   model?: string,       // override the NVIDIA NIM model (default: meta/llama-3.2-11b-vision-instruct)
+//   model?: string,       // override the NVIDIA NIM model (default: z-ai/glm-5.1)
 //   reset?: boolean       // clear history for sessionId before sending this turn
 // }
 // Returns: { sessionId, reply: { role, content }, history: Array }
