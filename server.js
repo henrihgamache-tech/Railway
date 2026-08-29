@@ -12,7 +12,9 @@ const BRIGHTDATA_WS =
 
 const AUTH_TOKEN = process.env.BRIDGE_AUTH_TOKEN || "change-me-in-production";
 
-const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
+// Overridable via env so tests can point this at a local mock instead of the real API.
+const NVIDIA_API_URL =
+  process.env.NVIDIA_API_URL || "https://integrate.api.nvidia.com/v1/chat/completions";
 const NVIDIA_CHAT_MODEL =
   process.env.NVIDIA_CHAT_MODEL || "deepseek-ai/deepseek-v4-pro-0813";
 const MAX_HISTORY_MESSAGES = 20; // bound in-memory session size (user+assistant turns)
@@ -20,6 +22,35 @@ const MAX_HISTORY_MESSAGES = 20; // bound in-memory session size (user+assistant
 // In-memory chat session store: sessionId -> array of {role, content} messages.
 // This resets whenever the process restarts; it's not persisted anywhere.
 const chatSessions = new Map();
+
+// Shared call into the NVIDIA NIM (OpenAI-compatible) chat completions API.
+// Returns the assistant's message object, or throws { status, body } on failure.
+async function callNvidiaChat(messages, model) {
+  const nimResponse = await fetch(NVIDIA_API_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      messages,
+      model: model || NVIDIA_CHAT_MODEL,
+    }),
+  });
+
+  const data = await nimResponse.json();
+
+  if (!nimResponse.ok) {
+    throw { status: nimResponse.status, body: data.error || data };
+  }
+
+  const reply = data.choices?.[0]?.message;
+  if (!reply) {
+    throw { status: 502, body: { error: "No reply from model", raw: data } };
+  }
+
+  return reply;
+}
 
 app.use((req, res, next) => {
   if (req.path === "/health") return next();
@@ -221,29 +252,7 @@ app.post("/chat", async (req, res) => {
   }
 
   try {
-    const nimResponse = await fetch(NVIDIA_API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messages: outgoingMessages,
-        model: model || NVIDIA_CHAT_MODEL,
-      }),
-    });
-
-    const data = await nimResponse.json();
-
-    if (!nimResponse.ok) {
-      console.error("NVIDIA NIM error:", data);
-      return res.status(nimResponse.status).json({ error: data.error || data });
-    }
-
-    const reply = data.choices?.[0]?.message;
-    if (!reply) {
-      return res.status(502).json({ error: "No reply from model", raw: data });
-    }
+    const reply = await callNvidiaChat(outgoingMessages, model);
 
     if (key) {
       const updated = [...outgoingMessages, reply].slice(-MAX_HISTORY_MESSAGES);
@@ -255,7 +264,59 @@ app.post("/chat", async (req, res) => {
 
     res.json({ sessionId: key, reply, history });
   } catch (err) {
+    if (err && err.status) {
+      console.error("NVIDIA NIM error:", err.body);
+      return res.status(err.status).json(err.body);
+    }
     console.error("Chat request failed:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /essay
+// Body: {
+//   topic: string,      // required — what the essay should be about
+//   wordCount?: number, // target length, default 500
+//   tone?: string,      // e.g. "persuasive", "academic", default "informative and neutral"
+//   model?: string,     // override the NVIDIA NIM model (default: deepseek-ai/deepseek-v4-pro-0813)
+// }
+// Returns: { essay: string, topic, wordCount, model }
+app.post("/essay", async (req, res) => {
+  if (!process.env.NVIDIA_API_KEY) {
+    return res.status(500).json({ error: "NVIDIA_API_KEY is not configured on the server" });
+  }
+
+  const { topic, wordCount = 500, tone = "informative and neutral", model } = req.body || {};
+  if (!topic) return res.status(400).json({ error: "topic is required" });
+
+  const messages = [
+    {
+      role: "system",
+      content:
+        "You are an expert essay writer. Write clear, well-structured, coherent essays " +
+        "with a strong introduction, developed body paragraphs, and a conclusion. " +
+        "Write only the essay itself, with no preamble or meta-commentary.",
+    },
+    {
+      role: "user",
+      content: `Write a ${wordCount}-word essay on the following topic: "${topic}". Tone: ${tone}.`,
+    },
+  ];
+
+  try {
+    const reply = await callNvidiaChat(messages, model);
+    res.json({
+      essay: reply.content,
+      topic,
+      wordCount,
+      model: model || NVIDIA_CHAT_MODEL,
+    });
+  } catch (err) {
+    if (err && err.status) {
+      console.error("NVIDIA NIM error:", err.body);
+      return res.status(err.status).json(err.body);
+    }
+    console.error("Essay request failed:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
